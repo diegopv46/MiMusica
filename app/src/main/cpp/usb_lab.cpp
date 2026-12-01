@@ -16,6 +16,10 @@
 #include <cstring>
 #include <ctime>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <sys/resource.h>
 #include <map>
 #include <set>
 #include <string>
@@ -465,6 +469,290 @@ std::string sweep(int rate, int ms, int ampDb) {
     return "OK;" + out;
 }
 
+// ---------- motor de flujo continuo: anillo de datos + hilo que alimenta el endpoint isócrono ----------
+struct Engine {
+    std::atomic<bool> running{false}, stopReq{false}, paused{false}, flushReq{false}, stalled{false};
+    std::atomic<uint64_t> wr{0}, rd{0}, flushTo{0};
+    std::atomic<int64_t> played{0}, underruns{0}, silencePackets{0}, urbsDone{0}, badUrbs{0}, maxGapMs{0}, submitted{0};
+    std::thread th;
+    std::vector<uint8_t> ring;
+    size_t capFrames = 0, mask = 0;
+    int rate = 0, channels = 2, bits = 24, subslot = 3, frameBytes = 6, maxPacket = 0, ep = 0, alt = 0, asIface = 0;
+    int pps = 8000, packetsPerUrb = 0, nUrb = 8, prefillFrames = 0;
+    std::mutex m;
+    std::string error, info;
+};
+Engine E;
+
+void engineInitRing(Engine& e, double seconds) {
+    size_t need = static_cast<size_t>(e.rate * seconds);
+    size_t cap = 1024;
+    while (cap < need) cap <<= 1;
+    e.capFrames = cap;
+    e.mask = cap - 1;
+    e.ring.assign(cap * static_cast<size_t>(e.frameBytes), 0);
+    e.wr = 0; e.rd = 0; e.flushTo = 0; e.flushReq = false;
+}
+
+// Productor: recibe float intercalado y lo guarda ya convertido al formato del DAC. Devuelve los cuadros aceptados.
+int engineWrite(Engine& e, const float* in, int frames) {
+    const uint64_t w = e.wr.load(std::memory_order_relaxed);
+    const uint64_t r = e.rd.load(std::memory_order_acquire);
+    const uint64_t freeF = e.capFrames - (w - r);
+    const int n = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(frames), freeF));
+    for (int f = 0; f < n; ++f) {
+        uint8_t* dst = &e.ring[static_cast<size_t>((w + static_cast<uint64_t>(f)) & e.mask) * static_cast<size_t>(e.frameBytes)];
+        for (int c = 0; c < e.channels; ++c) {
+            float x = in[static_cast<size_t>(f) * static_cast<size_t>(e.channels) + static_cast<size_t>(c)];
+            if (!(x == x)) x = 0.0f;
+            if (x > 1.0f) x = 1.0f; else if (x < -1.0f) x = -1.0f;
+            uint8_t* q = dst + static_cast<size_t>(c) * static_cast<size_t>(e.subslot);
+            if (e.subslot == 3) {
+                const int32_t v = static_cast<int32_t>(lrintf(x * 8388607.0f));
+                q[0] = v & 0xFF; q[1] = (v >> 8) & 0xFF; q[2] = (v >> 16) & 0xFF;
+            } else if (e.subslot == 4) {
+                const int32_t v = static_cast<int32_t>(llrint(static_cast<double>(x) * 2147483647.0));
+                q[0] = v & 0xFF; q[1] = (v >> 8) & 0xFF; q[2] = (v >> 16) & 0xFF; q[3] = (v >> 24) & 0xFF;
+            } else {
+                const int16_t v = static_cast<int16_t>(lrintf(x * 32767.0f));
+                q[0] = v & 0xFF; q[1] = (v >> 8) & 0xFF;
+            }
+        }
+    }
+    e.wr.store(w + static_cast<uint64_t>(n), std::memory_order_release);
+    return n;
+}
+
+// Descarta lo escrito hasta ahora (para saltos de posición); lo que se escriba después se conserva.
+void engineFlush(Engine& e) {
+    e.flushTo.store(e.wr.load(std::memory_order_acquire), std::memory_order_release);
+    e.flushReq.store(true, std::memory_order_release);
+}
+
+// Consumidor: llena n paquetes desde el anillo (o con silencio si falta). Devuelve los cuadros de datos reales usados.
+int packetsFromRing(Engine& e, uint8_t* buf, int n, int64_t& acc, bool& inUnder, unsigned* lens, bool& tooBig) {
+    size_t off = 0;
+    int data = 0;
+    for (int p = 0; p < n; ++p) {
+        acc += e.rate;
+        const int frames = static_cast<int>(acc / e.pps);
+        acc -= static_cast<int64_t>(frames) * e.pps;
+        const size_t bytes = static_cast<size_t>(frames) * static_cast<size_t>(e.frameBytes);
+        if (bytes > static_cast<size_t>(e.maxPacket)) { tooBig = true; return data; }
+        if (e.flushReq.exchange(false, std::memory_order_acq_rel)) {
+            const uint64_t ft = e.flushTo.load(std::memory_order_acquire);
+            if (ft > e.rd.load(std::memory_order_relaxed)) e.rd.store(ft, std::memory_order_release);
+        }
+        const uint64_t r = e.rd.load(std::memory_order_relaxed);
+        const uint64_t w = e.wr.load(std::memory_order_acquire);
+        const bool paused = e.paused.load(std::memory_order_relaxed);
+        if (!paused && w - r >= static_cast<uint64_t>(frames)) {
+            const size_t start = static_cast<size_t>(r & e.mask);
+            const size_t first = std::min<size_t>(static_cast<size_t>(frames), e.capFrames - start);
+            memcpy(buf + off, &e.ring[start * static_cast<size_t>(e.frameBytes)], first * static_cast<size_t>(e.frameBytes));
+            if (first < static_cast<size_t>(frames)) {
+                memcpy(buf + off + first * static_cast<size_t>(e.frameBytes), &e.ring[0], (static_cast<size_t>(frames) - first) * static_cast<size_t>(e.frameBytes));
+            }
+            e.rd.store(r + static_cast<uint64_t>(frames), std::memory_order_release);
+            data += frames;
+            inUnder = false;
+        } else {
+            memset(buf + off, 0, bytes);
+            e.silencePackets++;
+            if (!paused && !inUnder) { e.underruns++; inUnder = true; }
+        }
+        lens[p] = static_cast<unsigned>(bytes);
+        off += bytes;
+    }
+    return data;
+}
+
+void engineFail(const std::string& msg) {
+    std::lock_guard<std::mutex> g(E.m);
+    if (E.error.empty()) E.error = msg;
+}
+
+void engineRun() {
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -19);
+    const int nUrb = E.nUrb, ppu = E.packetsPerUrb;
+    const size_t urbSize = sizeof(usbdevfs_urb) + static_cast<size_t>(ppu) * sizeof(usbdevfs_iso_packet_desc);
+    std::vector<usbdevfs_urb*> urbs(static_cast<size_t>(nUrb), nullptr);
+    std::vector<std::vector<uint8_t>> bufs(static_cast<size_t>(nUrb));
+    std::vector<int> dataFrames(static_cast<size_t>(nUrb), 0);
+    for (int i = 0; i < nUrb; ++i) {
+        urbs[static_cast<size_t>(i)] = static_cast<usbdevfs_urb*>(calloc(1, urbSize));
+        bufs[static_cast<size_t>(i)].assign(static_cast<size_t>(ppu) * static_cast<size_t>(E.maxPacket), 0);
+        urbs[static_cast<size_t>(i)]->usercontext = reinterpret_cast<void*>(static_cast<intptr_t>(i));
+    }
+    int inflight = 0;
+    long long cumTd = 0;
+    int64_t acc = 0;
+    bool inUnder = false;
+
+    auto submit = [&](int i) -> bool {
+        usbdevfs_urb* u = urbs[static_cast<size_t>(i)];
+        int n = ppu;
+        while (n > 1 && (((cumTd + n) % 255) == 0 || ((cumTd + n) % 255) == 254)) n--;  // evitar terminar en el límite de segmento
+        unsigned lens[128];
+        bool tooBig = false;
+        uint8_t* buf = bufs[static_cast<size_t>(i)].data();
+        dataFrames[static_cast<size_t>(i)] = packetsFromRing(E, buf, n, acc, inUnder, lens, tooBig);
+        if (tooBig) { engineFail("un paquete excede el máximo del endpoint"); return false; }
+        size_t off = 0;
+        for (int p = 0; p < n; ++p) {
+            u->iso_frame_desc[p].length = lens[p];
+            u->iso_frame_desc[p].actual_length = 0;
+            u->iso_frame_desc[p].status = 0;
+            off += lens[p];
+        }
+        u->type = USBDEVFS_URB_TYPE_ISO;
+        u->endpoint = static_cast<unsigned char>(E.ep);
+        u->flags = USBDEVFS_URB_ISO_ASAP;
+        u->buffer = buf;
+        u->buffer_length = static_cast<int>(off);
+        u->number_of_packets = n;
+        u->status = 0; u->actual_length = 0; u->error_count = 0;
+        if (ioctl(S.fd, USBDEVFS_SUBMITURB, u) != 0) { engineFail(std::string("SUBMITURB falló: ") + strerror(errno)); return false; }
+        cumTd += n;
+        inflight++;
+        E.submitted++;
+        return true;
+    };
+
+    const int64_t tw = nowMs();
+    while (!E.stopReq.load() && (E.wr.load(std::memory_order_acquire) - E.rd.load(std::memory_order_relaxed)) < static_cast<uint64_t>(E.prefillFrames)) {
+        if (nowMs() - tw > 10000) { engineFail("no llegaron datos suficientes en 10 s"); break; }
+        usleep(2000);
+    }
+    bool good = !E.stopReq.load();
+    {
+        std::lock_guard<std::mutex> g(E.m);
+        if (!E.error.empty()) good = false;
+    }
+    for (int i = 0; i < nUrb && good; ++i) good = submit(i);
+    int stallMs = 0;
+    int64_t lastDone = nowMs();
+    while (good && inflight > 0 && !E.stopReq.load()) {
+        pollfd pfd{S.fd, POLLOUT, 0};
+        const int pr = poll(&pfd, 1, 200);
+        if (pr == 0) {
+            stallMs += 200;
+            if (stallMs >= 1000) { engineFail("el endpoint dejó de completar transferencias (atasco)"); E.stalled = true; break; }
+            continue;
+        }
+        if (pr < 0) { if (errno == EINTR) continue; engineFail(std::string("poll falló: ") + strerror(errno)); break; }
+        stallMs = 0;
+        usbdevfs_urb* done = nullptr;
+        if (ioctl(S.fd, USBDEVFS_REAPURBNDELAY, &done) != 0) {
+            if (errno == EAGAIN) continue;
+            engineFail(std::string("REAPURB falló: ") + strerror(errno));
+            break;
+        }
+        inflight--;
+        const int i = static_cast<int>(reinterpret_cast<intptr_t>(done->usercontext));
+        E.played += dataFrames[static_cast<size_t>(i)];
+        E.urbsDone++;
+        const int64_t t = nowMs();
+        if (t - lastDone > E.maxGapMs.load()) E.maxGapMs = t - lastDone;
+        lastDone = t;
+        if (done->status != 0 || done->error_count != 0) E.badUrbs++;
+        if (!submit(i)) break;
+    }
+    if (inflight > 0) {
+        for (int i = 0; i < nUrb; ++i) ioctl(S.fd, USBDEVFS_DISCARDURB, urbs[static_cast<size_t>(i)]);
+        for (int k = 0; k < 100 && inflight > 0; ++k) {
+            usbdevfs_urb* done = nullptr;
+            if (ioctl(S.fd, USBDEVFS_REAPURBNDELAY, &done) == 0) inflight--; else usleep(2000);
+        }
+    }
+    usbdevfs_setinterface si;
+    si.interface = static_cast<unsigned int>(E.asIface);
+    si.altsetting = 0;
+    ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
+    for (auto* u : urbs) free(u);
+    E.running = false;
+}
+
+std::string streamStats() {
+    std::string err;
+    {
+        std::lock_guard<std::mutex> g(E.m);
+        err = E.error;
+    }
+    const uint64_t w = E.wr.load(), r = E.rd.load();
+    std::string out = "OK;";
+    addf(out, "activo=%d; en cola=%llu cuadros; baches (underruns)=%lld; paquetes de silencio=%lld; reproducidos=%lld cuadros; URBs completados=%lld; con error=%lld; atasco=%s; hueco máx=%lld ms",
+         E.running.load() ? 1 : 0, static_cast<unsigned long long>(w - r), static_cast<long long>(E.underruns.load()),
+         static_cast<long long>(E.silencePackets.load()), static_cast<long long>(E.played.load()),
+         static_cast<long long>(E.urbsDone.load()), static_cast<long long>(E.badUrbs.load()),
+         E.stalled.load() ? "SÍ" : "no", static_cast<long long>(E.maxGapMs.load()));
+    if (!err.empty()) addf(out, "; error: %s", err.c_str());
+    return out;
+}
+
+std::string streamStart(int rate, int urbMs, int nUrbReq, int prefillMs) {
+    if (E.running.load()) return "ERR;ya hay un flujo activo";
+    if (E.th.joinable()) E.th.join();
+    if (S.claimed.empty()) return "ERR;primero hay que reclamar el DAC";
+    const Alt* chosen = nullptr;
+    for (int want : {24, 32, 16}) {
+        for (const Alt& a : S.alts) if (a.channels == 2 && a.bits == want) { chosen = &a; break; }
+        if (chosen) break;
+    }
+    if (!chosen) return "ERR;no hay una alternativa estéreo";
+    if (chosen->interval != 1) return "ERR;intervalo de endpoint no soportado";
+    if (S.clockId >= 0) {
+        const uint16_t cidx = static_cast<uint16_t>((S.clockId << 8) | S.acIface);
+        uint8_t b[4] = {static_cast<uint8_t>(rate & 0xFF), static_cast<uint8_t>((rate >> 8) & 0xFF),
+                        static_cast<uint8_t>((rate >> 16) & 0xFF), static_cast<uint8_t>((rate >> 24) & 0xFF)};
+        if (ctrl(S.fd, 0x21, 0x01, 0x0100, cidx, b, 4) != 4) {
+            return std::string("ERR;el DAC no aceptó ") + std::to_string(rate) + " Hz (" + strerror(errno) + ")";
+        }
+        uint8_t r[4] = {0, 0, 0, 0};
+        if (ctrl(S.fd, 0xA1, 0x01, 0x0100, cidx, r, 4) == 4) {
+            const int actual = r[0] | (r[1] << 8) | (r[2] << 16) | (r[3] << 24);
+            if (actual != rate) return "ERR;el DAC respondió " + std::to_string(actual) + " Hz en lugar de " + std::to_string(rate);
+        }
+    }
+    const int speed = ioctl(S.fd, USBDEVFS_GET_SPEED);
+    const bool hs = speed >= 3;
+    E.rate = rate; E.channels = chosen->channels; E.bits = chosen->bits; E.subslot = chosen->subslot;
+    E.frameBytes = chosen->channels * chosen->subslot;
+    E.maxPacket = chosen->maxPacket; E.ep = chosen->epAddr; E.alt = chosen->alt; E.asIface = S.asIface;
+    E.pps = hs ? 8000 : 1000;
+    const int maxFrames = (rate + E.pps - 1) / E.pps;
+    if (maxFrames * E.frameBytes > E.maxPacket) {
+        return "ERR;" + std::to_string(rate) + " Hz no cabe en el paquete máximo del endpoint (" + std::to_string(E.maxPacket) + " bytes)";
+    }
+    usbdevfs_setinterface si;
+    si.interface = static_cast<unsigned int>(S.asIface);
+    si.altsetting = static_cast<unsigned int>(chosen->alt);
+    if (ioctl(S.fd, USBDEVFS_SETINTERFACE, &si) != 0) return std::string("ERR;no pude activar la alternativa (") + strerror(errno) + ")";
+    E.packetsPerUrb = std::max(1, std::min(128, hs ? urbMs * 8 : urbMs));
+    E.nUrb = std::max(2, std::min(32, nUrbReq));
+    E.prefillFrames = static_cast<int>(static_cast<int64_t>(rate) * std::max(0, prefillMs) / 1000);
+    engineInitRing(E, 0.8);
+    E.paused = false; E.stopReq = false; E.stalled = false;
+    E.played = 0; E.underruns = 0; E.silencePackets = 0; E.urbsDone = 0; E.badUrbs = 0; E.maxGapMs = 0; E.submitted = 0;
+    {
+        std::lock_guard<std::mutex> g(E.m);
+        E.error.clear();
+    }
+    E.running = true;
+    E.th = std::thread(engineRun);
+    char info[200];
+    snprintf(info, sizeof(info), "%s, %d Hz, %d bits, URB de %d paquetes x %d, anillo de %zu cuadros, relleno previo %d ms",
+             hs ? "alta velocidad" : "velocidad completa", rate, chosen->bits, E.packetsPerUrb, E.nUrb, E.capFrames, prefillMs);
+    return std::string("OK;") + info;
+}
+
+std::string streamStop() {
+    E.stopReq = true;
+    if (E.th.joinable()) E.th.join();
+    E.running = false;
+    return streamStats();
+}
+
 std::string jstr(JNIEnv* env, jstring s) { (void)env; (void)s; return ""; }
 
 }  // namespace lab
@@ -514,4 +802,37 @@ Java_com_example_mimusica_NativeUsb_labReset(JNIEnv* env, jobject) {
     const int r = ioctl(lab::S.fd, USBDEVFS_RESET, 0);
     std::string out = r == 0 ? "OK;dispositivo reiniciado" : std::string("ERR;no pude reiniciarlo (") + strerror(errno) + ")";
     return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamStart(JNIEnv* env, jobject, jint rate, jint urbMs, jint nUrb, jint prefillMs) {
+    return env->NewStringUTF(lab::streamStart(rate, urbMs, nUrb, prefillMs).c_str());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamWrite(JNIEnv* env, jobject, jobject buf, jint offsetFrames, jint frames) {
+    if (!lab::E.running.load()) return -1;
+    float* p = static_cast<float*>(env->GetDirectBufferAddress(buf));
+    if (!p) return -2;
+    return lab::engineWrite(lab::E, p + static_cast<size_t>(offsetFrames) * 2, frames);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamStats(JNIEnv* env, jobject) {
+    return env->NewStringUTF(lab::streamStats().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamStop(JNIEnv* env, jobject) {
+    return env->NewStringUTF(lab::streamStop().c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamPause(JNIEnv*, jobject, jint paused) {
+    lab::E.paused = paused != 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_mimusica_NativeUsb_labStreamFlush(JNIEnv*, jobject) {
+    lab::engineFlush(lab::E);
 }

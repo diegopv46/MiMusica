@@ -25,7 +25,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /** Pruebas del controlador USB propio. Cada paso es un botón aparte y solo se habilita si el anterior salió bien. */
 object UsbLab {
@@ -40,6 +45,11 @@ object UsbLab {
     var allowMax by mutableStateOf(false)
     var muted by mutableStateOf(false)
     var toneDb by mutableFloatStateOf(-36f)
+    var streaming by mutableStateOf(false)
+    var streamRate by mutableIntStateOf(48000)
+    @Volatile private var cancelFlag = false
+
+    fun cancelStream() { cancelFlag = true }
     var log by mutableStateOf("")
     private var conn: UsbDeviceConnection? = null
 
@@ -166,6 +176,68 @@ object UsbLab {
         busy = false
     }
 
+    suspend fun streamTest(seconds: Int) {
+        busy = true
+        streaming = true
+        cancelFlag = false
+        add("— Flujo continuo: %d Hz, %d s, %d dBFS (izquierdo 440 Hz, derecho 660 Hz) —".format(streamRate, seconds, toneDb.roundToInt()))
+        val res = withContext(Dispatchers.IO) {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            try { runStream(streamRate, seconds) }
+            finally { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
+        }
+        add(res)
+        streaming = false
+        busy = false
+    }
+
+    private fun runStream(rate: Int, seconds: Int): String {
+        val start = NativeUsb.labStreamStart(rate, 16, 8, 150)
+        if (!ok(start)) return "No arrancó: " + text(start)
+        val out = StringBuilder(text(start)).append('\n')
+        val block = rate / 100
+        val bb = ByteBuffer.allocateDirect(block * 2 * 4).order(ByteOrder.nativeOrder())
+        val fb = bb.asFloatBuffer()
+        val amp = 10.0.pow(toneDb / 20.0)
+        val total = rate.toLong() * seconds
+        val fade = rate * 0.3
+        val w1 = 2 * PI * 440.0 / rate
+        val w2 = 2 * PI * 660.0 / rate
+        var p1 = 0.0
+        var p2 = 0.0
+        var produced = 0L
+        var aborted: String? = null
+        val t0 = System.nanoTime()
+        loop@ while (produced < total) {
+            if (cancelFlag) { aborted = "cancelado por el usuario"; break }
+            for (i in 0 until block) {
+                val pos = produced + i
+                var env = 1.0
+                if (pos < fade) env = pos / fade
+                val left = (total - pos).toDouble()
+                if (left < fade) env = minOf(env, maxOf(left, 0.0) / fade)
+                fb.put(i * 2, (amp * env * sin(p1)).toFloat())
+                fb.put(i * 2 + 1, (amp * env * sin(p2)).toFloat())
+                p1 += w1; if (p1 > 2 * PI) p1 -= 2 * PI
+                p2 += w2; if (p2 > 2 * PI) p2 -= 2 * PI
+            }
+            var done = 0
+            while (done < block) {
+                val n = NativeUsb.labStreamWrite(bb, done, block - done)
+                if (n < 0) { aborted = "el flujo se detuvo (código $n)"; break@loop }
+                if (n == 0) Thread.sleep(3) else done += n
+                if (cancelFlag) break
+            }
+            produced += block
+        }
+        if (aborted == null) Thread.sleep(700)
+        val realMs = (System.nanoTime() - t0) / 1_000_000
+        out.append("Tiempo real: %d ms (esperado ~%d ms), cuadros enviados al anillo: %d de %d\n".format(realMs, seconds * 1000L + 700, produced, total))
+        out.append(text(NativeUsb.labStreamStop()))
+        if (aborted != null) out.append("\nInterrumpido: ").append(aborted)
+        return out.toString()
+    }
+
     private fun recoverNow(): String {
         val sb = StringBuilder()
         if (claimed) sb.append(text(NativeUsb.labRelease()))
@@ -270,6 +342,23 @@ fun UsbLabScreen(onBack: () -> Unit) {
         }
         Button(onClick = { scope.launch { UsbLab.recover() } }, enabled = (UsbLab.claimed || UsbLab.connected) && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
             Text("5. Devolver el DAC al sistema")
+        }
+        Text("Flujo continuo (anillo de datos + hilo propio). Frecuencia en kHz:", modifier = Modifier.padding(top = 12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(44100, 48000, 96000, 192000, 384000).forEach { r ->
+                OutlinedButton(onClick = { UsbLab.streamRate = r }, enabled = !UsbLab.busy, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text((if (UsbLab.streamRate == r) "✓ " else "") + (if (r % 1000 == 0) "${r / 1000}" else "%.1f".format(r / 1000f)))
+                }
+            }
+        }
+        Button(onClick = { scope.launch { UsbLab.streamTest(30) } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            Text("4e. Flujo continuo de 30 s")
+        }
+        Button(onClick = { scope.launch { UsbLab.streamTest(300) } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            Text("4f. Flujo continuo de 5 min")
+        }
+        OutlinedButton(onClick = { UsbLab.cancelStream() }, enabled = UsbLab.streaming, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            Text("Detener el flujo")
         }
         OutlinedButton(onClick = { scope.launch { UsbLab.reset() } }, enabled = UsbLab.connected && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
             Text("Reiniciar el dispositivo USB (último recurso)")
