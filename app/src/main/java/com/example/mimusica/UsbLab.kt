@@ -125,10 +125,22 @@ object UsbLab {
         add("— 4. Tono de prueba (3 s, 48 kHz, suave; URB %d ms x %d) —".format(urbMs, nUrb))
         val r = withContext(Dispatchers.IO) {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            try { NativeUsb.labTone(48000, 3000, -36, urbMs, nUrb) }
+            try { NativeUsb.labTone(48000, 3000, -36, urbMs, nUrb, 0) }
             finally { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
         }
         add((if (ok(r)) "Terminó: " else "Falló: ") + text(r))
+        busy = false
+    }
+
+    suspend fun sweep() {
+        busy = true
+        add("— 4d. Barrido automático (unos 50 s; oirás tonos suaves) —")
+        val r = withContext(Dispatchers.IO) {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            try { NativeUsb.labSweep(48000, 6000) }
+            finally { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
+        }
+        add(text(r))
         busy = false
     }
 
@@ -222,6 +234,9 @@ fun UsbLabScreen(onBack: () -> Unit) {
         }
         Button(onClick = { scope.launch { UsbLab.tone(16, 8) } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
             Text("4c. Tono: URB de 16 ms x 8")
+        }
+        Button(onClick = { scope.launch { UsbLab.sweep() } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            Text("4d. Barrido automático (≈ 50 s)")
         }
         Button(onClick = { scope.launch { UsbLab.recover() } }, enabled = (UsbLab.claimed || UsbLab.connected) && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
             Text("5. Devolver el DAC al sistema")

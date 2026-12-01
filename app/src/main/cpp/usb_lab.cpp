@@ -286,44 +286,49 @@ int64_t nowMs() {
     return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
 }
 
-std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrbReq) {
-    if (S.claimed.empty()) return "ERR;primero hay que reclamar el DAC";
+struct StreamResult {
+    bool ok = false;
+    std::string fail, info;
+    int submitted = 0, completed = 0, badStatus = 0, lastStatus = 0, rearms = 0;
+    int64_t elapsed = 0, maxGap = 0;
+    std::vector<int> firstFrames, lastFrames;
+};
+
+// Envía un tono por transferencias isócronas. rearmEvery > 0: cada tantas transferencias vacía la cola
+// y vuelve a activar la alternativa (prueba de una posible solución al atasco en alta velocidad).
+StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int rearmEvery) {
+    StreamResult R;
+    if (S.claimed.empty()) { R.fail = "primero hay que reclamar el DAC"; return R; }
     const Alt* chosen = nullptr;
     for (const Alt& a : S.alts) if (a.bits == 24 && a.channels == 2) { chosen = &a; break; }
     if (!chosen) for (const Alt& a : S.alts) if (a.channels == 2) { chosen = &a; break; }
-    if (!chosen) return "ERR;no hay una alternativa estéreo";
-    if (chosen->interval != 1) return "ERR;intervalo de endpoint no soportado";
-    std::string out;
+    if (!chosen) { R.fail = "no hay una alternativa estéreo"; return R; }
+    if (chosen->interval != 1) { R.fail = "intervalo de endpoint no soportado"; return R; }
 
-    // 1) frecuencia de muestreo en el reloj del DAC
     if (S.clockId >= 0) {
         const uint16_t cidx = static_cast<uint16_t>((S.clockId << 8) | S.acIface);
         uint8_t b[4] = {static_cast<uint8_t>(rate & 0xFF), static_cast<uint8_t>((rate >> 8) & 0xFF),
                         static_cast<uint8_t>((rate >> 16) & 0xFF), static_cast<uint8_t>((rate >> 24) & 0xFF)};
         if (ctrl(S.fd, 0x21, 0x01, 0x0100, cidx, b, 4) != 4) {
-            return std::string("ERR;no pude fijar la frecuencia en el reloj (") + strerror(errno) + ")";
-        }
-        uint8_t r[4] = {0, 0, 0, 0};
-        if (ctrl(S.fd, 0xA1, 0x01, 0x0100, cidx, r, 4) == 4) {
-            const int actual = r[0] | (r[1] << 8) | (r[2] << 16) | (r[3] << 24);
-            addf(out, "reloj a %d Hz; ", actual);
+            R.fail = std::string("no pude fijar la frecuencia en el reloj (") + strerror(errno) + ")";
+            return R;
         }
     }
-    // 2) alternativa de streaming
     usbdevfs_setinterface si;
     si.interface = static_cast<unsigned int>(S.asIface);
     si.altsetting = static_cast<unsigned int>(chosen->alt);
     if (ioctl(S.fd, USBDEVFS_SETINTERFACE, &si) != 0) {
-        return std::string("ERR;no pude activar la alternativa (") + strerror(errno) + ")";
+        R.fail = std::string("no pude activar la alternativa (") + strerror(errno) + ")";
+        return R;
     }
-    // 3) velocidad del bus
     const int speed = ioctl(S.fd, USBDEVFS_GET_SPEED);
     const bool hs = speed >= 3;
     IsoPlan plan{(hs ? 8000 : 1000), chosen->channels, chosen->bits, chosen->subslot, chosen->maxPacket};
     const int packetsPerUrb = std::max(1, std::min(128, hs ? urbMs * 8 : urbMs));
     const int nUrb = std::max(2, std::min(32, nUrbReq));
-    addf(out, "bus %s (código %d), alternativa %d (%d bits), URB de %d paquetes (%d ms) x %d; ",
-         hs ? "alta velocidad" : "velocidad completa", speed, chosen->alt, chosen->bits, packetsPerUrb, hs ? packetsPerUrb / 8 : packetsPerUrb, nUrb);
+    addf(R.info, "%s, alt %d (%d bits), URB de %d paquetes (%d ms) x %d", hs ? "alta velocidad" : "velocidad completa",
+         chosen->alt, chosen->bits, packetsPerUrb, hs ? packetsPerUrb / 8 : packetsPerUrb, nUrb);
+    if (rearmEvery > 0) addf(R.info, ", reactivando cada %d", rearmEvery);
 
     const size_t urbSize = sizeof(usbdevfs_urb) + static_cast<size_t>(packetsPerUrb) * sizeof(usbdevfs_iso_packet_desc);
     std::vector<usbdevfs_urb*> urbs(nUrb, nullptr);
@@ -337,45 +342,59 @@ std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrbReq) {
     st.total = static_cast<int64_t>(rate) * ms / 1000;
     st.amp = std::pow(10.0, ampDb / 20.0);
 
-    int inflight = 0, submitted = 0, completed = 0, badStatus = 0, lastStatus = 0;
-    int64_t t0 = nowMs(), lastDone = t0, maxGap = 0;
-    std::vector<int> firstFrames, lastFrames;
-    std::string fail;
-    for (int i = 0; i < nUrb; ++i) {
-        if (!fillUrb(urbs[i], bufs[i].data(), packetsPerUrb, plan, st, rate, chosen->epAddr)) { fail = "un paquete excede el máximo del endpoint"; break; }
-        if (ioctl(S.fd, USBDEVFS_SUBMITURB, urbs[i]) != 0) { addf(fail, "SUBMITURB falló: %d (%s)", errno, strerror(errno)); break; }
-        inflight++; submitted++;
-    }
-    while (inflight > 0 && fail.empty()) {
+    int inflight = 0;
+    auto submit = [&](usbdevfs_urb* u, int i) -> bool {
+        if (!fillUrb(u, bufs[i].data(), packetsPerUrb, plan, st, rate, chosen->epAddr)) { R.fail = "un paquete excede el máximo del endpoint"; return false; }
+        if (ioctl(S.fd, USBDEVFS_SUBMITURB, u) != 0) { addf(R.fail, "SUBMITURB falló: %d (%s)", errno, strerror(errno)); return false; }
+        inflight++; R.submitted++;
+        return true;
+    };
+    auto prime = [&]() -> bool {
+        for (int i = 0; i < nUrb && st.produced < st.total; ++i) if (!submit(urbs[i], i)) return false;
+        return true;
+    };
+
+    int sinceRearm = 0;
+    bool draining = false;
+    const int64_t t0 = nowMs();
+    int64_t lastDone = t0;
+    prime();
+    while (R.fail.empty() && inflight > 0) {
         pollfd pfd{S.fd, POLLOUT, 0};
-        const int pr = poll(&pfd, 1, 1000);
-        if (pr <= 0) {
-            addf(fail, "se agotó la espera: %d completados en %lld ms, %d en vuelo, hueco máximo previo %lld ms",
-                 completed, static_cast<long long>(nowMs() - t0), inflight, static_cast<long long>(maxGap));
+        if (poll(&pfd, 1, 1000) <= 0) {
+            addf(R.fail, "se atascó: %d completados en %lld ms, %d en vuelo, hueco máximo previo %lld ms",
+                 R.completed, static_cast<long long>(nowMs() - t0), inflight, static_cast<long long>(R.maxGap));
             break;
         }
         usbdevfs_urb* done = nullptr;
         if (ioctl(S.fd, USBDEVFS_REAPURBNDELAY, &done) != 0) {
             if (errno == EAGAIN) continue;
-            addf(fail, "REAPURB falló: %d (%s)", errno, strerror(errno));
+            addf(R.fail, "REAPURB falló: %d (%s)", errno, strerror(errno));
             break;
         }
-        inflight--; completed++;
+        inflight--; R.completed++; sinceRearm++;
         const int64_t t = nowMs();
-        maxGap = std::max<int64_t>(maxGap, t - lastDone);
+        R.maxGap = std::max<int64_t>(R.maxGap, t - lastDone);
         lastDone = t;
-        if (firstFrames.size() < 3) firstFrames.push_back(done->start_frame);
-        lastFrames.push_back(done->start_frame);
-        if (lastFrames.size() > 3) lastFrames.erase(lastFrames.begin());
-        if (done->status != 0 || done->error_count != 0) { badStatus++; lastStatus = done->status; }
-        if (st.produced < st.total) {
+        if (R.firstFrames.size() < 3) R.firstFrames.push_back(done->start_frame);
+        R.lastFrames.push_back(done->start_frame);
+        if (R.lastFrames.size() > 3) R.lastFrames.erase(R.lastFrames.begin());
+        if (done->status != 0 || done->error_count != 0) { R.badStatus++; R.lastStatus = done->status; }
+        if (!draining && rearmEvery > 0 && sinceRearm >= rearmEvery) draining = true;
+        if (!draining && st.produced < st.total) {
             const int i = static_cast<int>(reinterpret_cast<intptr_t>(done->usercontext));
-            if (!fillUrb(done, bufs[i].data(), packetsPerUrb, plan, st, rate, chosen->epAddr)) { fail = "un paquete excede el máximo del endpoint"; break; }
-            if (ioctl(S.fd, USBDEVFS_SUBMITURB, done) == 0) { inflight++; submitted++; }
-            else addf(fail, "SUBMITURB falló: %d (%s)", errno, strerror(errno));
+            if (!submit(done, i)) break;
+        }
+        if (draining && inflight == 0 && st.produced < st.total) {
+            si.altsetting = 0;
+            ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
+            si.altsetting = static_cast<unsigned int>(chosen->alt);
+            ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
+            R.rearms++; sinceRearm = 0; draining = false;
+            if (!prime()) break;
         }
     }
-    if (inflight > 0) {  // salida de emergencia: cancelar lo pendiente
+    if (inflight > 0) {
         for (int i = 0; i < nUrb; ++i) ioctl(S.fd, USBDEVFS_DISCARDURB, urbs[i]);
         for (int k = 0; k < 50 && inflight > 0; ++k) {
             usbdevfs_urb* done = nullptr;
@@ -385,15 +404,38 @@ std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrbReq) {
     si.altsetting = 0;
     ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
     for (auto* u : urbs) free(u);
+    R.elapsed = nowMs() - t0;
+    R.ok = R.fail.empty();
+    return R;
+}
 
-    addf(out, "enviados: %d, completados: %d, con error: %d", submitted, completed, badStatus);
-    if (badStatus) addf(out, " (último estado %d)", lastStatus);
-    addf(out, ", hueco máximo entre completados: %lld ms, duración: %lld ms", static_cast<long long>(maxGap), static_cast<long long>(nowMs() - t0));
-    out += ", start_frame inicial:";
-    for (int f : firstFrames) addf(out, " %d", f);
-    out += ", final:";
-    for (int f : lastFrames) addf(out, " %d", f);
-    return (fail.empty() ? "OK;" : "ERR;") + out + (fail.empty() ? "" : " · " + fail);
+std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrb, int rearmEvery) {
+    StreamResult R = runTone(rate, ms, ampDb, urbMs, nUrb, rearmEvery);
+    std::string out = R.info;
+    if (!R.info.empty()) out += "; ";
+    addf(out, "enviados: %d, completados: %d, con error: %d", R.submitted, R.completed, R.badStatus);
+    if (R.badStatus) addf(out, " (último estado %d)", R.lastStatus);
+    if (rearmEvery > 0) addf(out, ", reactivaciones: %d", R.rearms);
+    addf(out, ", hueco máximo: %lld ms, duración: %lld ms", static_cast<long long>(R.maxGap), static_cast<long long>(R.elapsed));
+    return (R.ok ? "OK;" : "ERR;") + out + (R.ok ? "" : " · " + R.fail);
+}
+
+// Prueba varias configuraciones seguidas y resume cuál aguanta.
+std::string sweep(int rate, int ms) {
+    struct Cfg { int urbMs, n, rearm; };
+    const std::vector<Cfg> cfgs = {{1, 32, 0}, {2, 16, 0}, {4, 16, 0}, {8, 8, 0}, {16, 8, 0}, {16, 4, 0}, {4, 16, 100}, {2, 16, 150}};
+    std::string out;
+    for (const Cfg& c : cfgs) {
+        StreamResult R = runTone(rate, ms, -40, c.urbMs, c.n, c.rearm);
+        addf(out, "URB %2d ms x%2d%s: %s | completados %d de %d enviados, %lld ms, hueco máx %lld ms, errores %d",
+             c.urbMs, c.n, c.rearm ? " (reactiva)" : "", R.ok ? "AGUANTÓ" : "SE ATASCÓ",
+             R.completed, R.submitted, static_cast<long long>(R.elapsed), static_cast<long long>(R.maxGap), R.badStatus);
+        if (c.rearm) addf(out, ", reactivaciones %d", R.rearms);
+        if (!R.ok) addf(out, " [%s]", R.fail.c_str());
+        out += "\n";
+        usleep(300000);
+    }
+    return "OK;" + out;
 }
 
 std::string jstr(JNIEnv* env, jstring s) { (void)env; (void)s; return ""; }
@@ -423,8 +465,13 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_mimusica_NativeUsb_labSetVolume(JNIEnv* env, jobject, jint raw) { return env->NewStringUTF(lab::setVolume(raw).c_str()); }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_example_mimusica_NativeUsb_labTone(JNIEnv* env, jobject, jint rate, jint ms, jint ampDb, jint urbMs, jint nUrb) {
-    return env->NewStringUTF(lab::tone(rate, ms, ampDb, urbMs, nUrb).c_str());
+Java_com_example_mimusica_NativeUsb_labTone(JNIEnv* env, jobject, jint rate, jint ms, jint ampDb, jint urbMs, jint nUrb, jint rearm) {
+    return env->NewStringUTF(lab::tone(rate, ms, ampDb, urbMs, nUrb, rearm).c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labSweep(JNIEnv* env, jobject, jint rate, jint ms) {
+    return env->NewStringUTF(lab::sweep(rate, ms).c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
