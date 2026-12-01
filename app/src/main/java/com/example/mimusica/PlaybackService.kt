@@ -93,15 +93,19 @@ class PlaybackService : MediaSessionService() {
         AppPrefs.init(this)
         DeviceProfiles.start(this)
         UsbAudio.init(this)
+        UsbExclusive.init(this)
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
                 context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean
             ): AudioSink? = DspAudioSink(
                 context.applicationContext,
-                DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(true)
-                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                    .build()
+                SwitchAudioSink(
+                    context.applicationContext,
+                    DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(true)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .build()
+                )
             )
         }
         val player = ExoPlayer.Builder(this, renderers)
@@ -188,6 +192,7 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onDestroy() {
+        UsbExclusive.shutdown()
         SleepTimer.set(0)
         SleepTimer.player = null
         session?.run {

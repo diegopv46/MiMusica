@@ -15,7 +15,9 @@ object NativeUsb {
     external fun labTone(rate: Int, ms: Int, ampDb: Int, urbMs: Int, nUrb: Int, rearm: Int, avoid: Int): String
     external fun labSweep(rate: Int, ms: Int, ampDb: Int): String
     external fun labMute(mode: Int): String
-    external fun labStreamStart(rate: Int, urbMs: Int, nUrb: Int, prefillMs: Int): String
+    external fun labStreamStart(rate: Int, urbMs: Int, nUrb: Int, prefillMs: Int, startPaused: Int): String
+    external fun labStreamPlayedIdx(): Long
+    external fun labStreamWritten(): Long
     external fun labStreamWrite(buf: java.nio.ByteBuffer, offsetFrames: Int, frames: Int): Int
     external fun labStreamStats(): String
     external fun labStreamStop(): String

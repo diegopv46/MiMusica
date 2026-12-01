@@ -356,6 +356,7 @@ fun AudioInfoScreen(onBack: () -> Unit) {
             }
         }) { Text("Probar módulo USB nativo") }
         OutlinedButton(onClick = { lab = true }) { Text("Laboratorio USB (experimental)") }
+        UsbExclusiveSection()
         Spacer(Modifier.height(8.dp))
         Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             Text(

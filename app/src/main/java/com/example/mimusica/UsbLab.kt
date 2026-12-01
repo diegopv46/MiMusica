@@ -82,6 +82,10 @@ object UsbLab {
     }
 
     suspend fun connect(ctx: Context) {
+        if (UsbExclusive.active || UsbExclusive.working) {
+            add("El modo USB exclusivo está activo: desactívalo antes de usar el laboratorio.")
+            return
+        }
         busy = true
         add("— 1. Conectar —")
         val (good, msg) = withContext(Dispatchers.IO) { doConnect(ctx) }
@@ -192,7 +196,7 @@ object UsbLab {
     }
 
     private fun runStream(rate: Int, seconds: Int): String {
-        val start = NativeUsb.labStreamStart(rate, 16, 8, 150)
+        val start = NativeUsb.labStreamStart(rate, 16, 8, 150, 0)
         if (!ok(start)) return "No arrancó: " + text(start)
         val out = StringBuilder(text(start)).append('\n')
         val block = rate / 100
@@ -230,9 +234,13 @@ object UsbLab {
             }
             produced += block
         }
-        if (aborted == null) Thread.sleep(700)
+        if (aborted == null) {   // esperar a que termine de sonar lo que quedó en el anillo
+            val tw = System.nanoTime()
+            while (NativeUsb.labStreamWritten() - NativeUsb.labStreamPlayedIdx() > rate / 100 && (System.nanoTime() - tw) / 1_000_000 < 4000) Thread.sleep(20)
+            Thread.sleep(100)
+        }
         val realMs = (System.nanoTime() - t0) / 1_000_000
-        out.append("Tiempo real: %d ms (esperado ~%d ms), cuadros enviados al anillo: %d de %d\n".format(realMs, seconds * 1000L + 700, produced, total))
+        out.append("Tiempo real: %d ms (esperado ~%d ms), cuadros enviados al anillo: %d de %d\n".format(realMs, seconds * 1000L, produced, total))
         out.append(text(NativeUsb.labStreamStop()))
         if (aborted != null) out.append("\nInterrumpido: ").append(aborted)
         return out.toString()
