@@ -38,6 +38,8 @@ object UsbLab {
     var volStartDb by mutableFloatStateOf(0f)
     var volDb by mutableFloatStateOf(0f)
     var allowMax by mutableStateOf(false)
+    var muted by mutableStateOf(false)
+    var toneDb by mutableFloatStateOf(-36f)
     var log by mutableStateOf("")
     private var conn: UsbDeviceConnection? = null
 
@@ -109,6 +111,26 @@ object UsbLab {
         } else {
             add("No pude leer el volumen: " + text(r))
         }
+        val m = withContext(Dispatchers.IO) { NativeUsb.labMute(-1) }
+        if (ok(m)) {
+            val p = m.split(';').drop(1)
+            muted = p.any { it == "1" }
+            add("Silencio (mute) del DAC, canales 0/1/2: " + p.joinToString(" ") + (if (muted) "  → ACTIVADO" else "  → desactivado") + "  (x = sin control)")
+        } else {
+            add("Silencio: " + text(m))
+        }
+        busy = false
+    }
+
+    suspend fun unmute() {
+        busy = true
+        add("— Quitar silencio del DAC —")
+        val m = withContext(Dispatchers.IO) { NativeUsb.labMute(0) }
+        if (ok(m)) {
+            val p = m.split(';').drop(1)
+            muted = p.any { it == "1" }
+            add("Silencio ahora: " + p.joinToString(" ") + (if (muted) "  → sigue activado" else "  → desactivado"))
+        } else add("No pude: " + text(m))
         busy = false
     }
 
@@ -122,10 +144,10 @@ object UsbLab {
 
     suspend fun tone(urbMs: Int, nUrb: Int) {
         busy = true
-        add("— 4. Tono de prueba (3 s, 48 kHz, suave; URB %d ms x %d) —".format(urbMs, nUrb))
+        add("— 4. Tono de prueba (3 s, 48 kHz, %d dBFS; URB %d ms x %d) —".format(toneDb.roundToInt(), urbMs, nUrb))
         val r = withContext(Dispatchers.IO) {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            try { NativeUsb.labTone(48000, 3000, -36, urbMs, nUrb, 0) }
+            try { NativeUsb.labTone(48000, 3000, toneDb.roundToInt(), urbMs, nUrb, 0, 0) }
             finally { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
         }
         add((if (ok(r)) "Terminó: " else "Falló: ") + text(r))
@@ -137,7 +159,7 @@ object UsbLab {
         add("— 4d. Barrido automático (unos 50 s; oirás tonos suaves) —")
         val r = withContext(Dispatchers.IO) {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            try { NativeUsb.labSweep(48000, 6000) }
+            try { NativeUsb.labSweep(48000, 6000, toneDb.roundToInt()) }
             finally { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
         }
         add(text(r))
@@ -156,7 +178,7 @@ object UsbLab {
         busy = true
         add("— 5. Devolver el DAC al sistema —")
         val msg = withContext(Dispatchers.IO) { recoverNow() }
-        claimed = false; connected = false; hasVol = false
+        claimed = false; connected = false; hasVol = false; muted = false
         add(msg)
         add("Si el DAC no vuelve a sonar, desconéctalo y vuelve a conectarlo.")
         busy = false
@@ -226,6 +248,14 @@ fun UsbLabScreen(onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall
             )
         }
+        if (UsbLab.muted) {
+            Button(onClick = { scope.launch { UsbLab.unmute() } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                Text("Quitar el silencio (mute) del DAC")
+            }
+        }
+        Text("Nivel del tono: %d dBFS (más bajo = más suave)".format(UsbLab.toneDb.roundToInt()), modifier = Modifier.padding(top = 10.dp))
+        Slider(value = UsbLab.toneDb, valueRange = -60f..-20f, onValueChange = { UsbLab.toneDb = it }, enabled = !UsbLab.busy)
+        Text("Sube de a poco: con auriculares sensibles, -30 ya es un nivel cómodo. Empieza bajo.", style = MaterialTheme.typography.bodySmall)
         Button(onClick = { scope.launch { UsbLab.tone(8, 8) } }, enabled = UsbLab.claimed && !UsbLab.busy, modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) {
             Text("4a. Tono: URB de 8 ms x 8")
         }

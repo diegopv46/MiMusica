@@ -219,6 +219,24 @@ std::string setVolume(int raw) {
 }
 
 // ---------- tono por transferencias isócronas ----------
+// mode -1: leer; 0: quitar silencio; 1: silenciar. Devuelve OK;canal0;canal1;canal2 (1 = silenciado, x = sin control)
+std::string mute(int mode) {
+    if (S.fuId < 0) return "ERR;sin unidad de funciones";
+    const uint16_t idx = static_cast<uint16_t>((S.fuId << 8) | S.acIface);
+    std::string out = "OK";
+    for (int ch = 0; ch <= 2; ++ch) {
+        const uint16_t val = static_cast<uint16_t>((0x01 << 8) | ch);
+        if (mode >= 0) {
+            uint8_t w = mode ? 1 : 0;
+            ctrl(S.fd, 0x21, 0x01, val, idx, &w, 1);
+        }
+        uint8_t r = 0;
+        if (ctrl(S.fd, 0xA1, 0x01, val, idx, &r, 1) == 1) addf(out, ";%d", r ? 1 : 0);
+        else out += ";x";
+    }
+    return out;
+}
+
 struct IsoPlan { int pps, channels, bits, subslot, maxPacket; };
 
 struct ToneState {
@@ -291,12 +309,13 @@ struct StreamResult {
     std::string fail, info;
     int submitted = 0, completed = 0, badStatus = 0, lastStatus = 0, rearms = 0;
     int64_t elapsed = 0, maxGap = 0;
+    long long tds = 0;
     std::vector<int> firstFrames, lastFrames;
 };
 
 // Envía un tono por transferencias isócronas. rearmEvery > 0: cada tantas transferencias vacía la cola
 // y vuelve a activar la alternativa (prueba de una posible solución al atasco en alta velocidad).
-StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int rearmEvery) {
+StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int rearmEvery, bool avoid) {
     StreamResult R;
     if (S.claimed.empty()) { R.fail = "primero hay que reclamar el DAC"; return R; }
     const Alt* chosen = nullptr;
@@ -329,6 +348,7 @@ StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int re
     addf(R.info, "%s, alt %d (%d bits), URB de %d paquetes (%d ms) x %d", hs ? "alta velocidad" : "velocidad completa",
          chosen->alt, chosen->bits, packetsPerUrb, hs ? packetsPerUrb / 8 : packetsPerUrb, nUrb);
     if (rearmEvery > 0) addf(R.info, ", reactivando cada %d", rearmEvery);
+    if (avoid) addf(R.info, ", evitando terminar un URB en el límite de segmento");
 
     const size_t urbSize = sizeof(usbdevfs_urb) + static_cast<size_t>(packetsPerUrb) * sizeof(usbdevfs_iso_packet_desc);
     std::vector<usbdevfs_urb*> urbs(nUrb, nullptr);
@@ -343,10 +363,16 @@ StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int re
     st.amp = std::pow(10.0, ampDb / 20.0);
 
     int inflight = 0;
+    long long cumTd = 0;
     auto submit = [&](usbdevfs_urb* u, int i) -> bool {
-        if (!fillUrb(u, bufs[i].data(), packetsPerUrb, plan, st, rate, chosen->epAddr)) { R.fail = "un paquete excede el máximo del endpoint"; return false; }
+        int n = packetsPerUrb;
+        if (avoid) {
+            while (n > 1 && (((cumTd + n) % 255) == 0 || ((cumTd + n) % 255) == 254)) n--;
+        }
+        if (!fillUrb(u, bufs[i].data(), n, plan, st, rate, chosen->epAddr)) { R.fail = "un paquete excede el máximo del endpoint"; return false; }
         if (ioctl(S.fd, USBDEVFS_SUBMITURB, u) != 0) { addf(R.fail, "SUBMITURB falló: %d (%s)", errno, strerror(errno)); return false; }
         inflight++; R.submitted++;
+        cumTd += n; R.tds = cumTd;
         return true;
     };
     auto prime = [&]() -> bool {
@@ -364,6 +390,7 @@ StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int re
         if (poll(&pfd, 1, 1000) <= 0) {
             addf(R.fail, "se atascó: %d completados en %lld ms, %d en vuelo, hueco máximo previo %lld ms",
                  R.completed, static_cast<long long>(nowMs() - t0), inflight, static_cast<long long>(R.maxGap));
+            addf(R.fail, ", paquetes enviados %lld (resto mod 255: %lld)", R.tds, R.tds % 255);
             break;
         }
         usbdevfs_urb* done = nullptr;
@@ -390,7 +417,7 @@ StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int re
             ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
             si.altsetting = static_cast<unsigned int>(chosen->alt);
             ioctl(S.fd, USBDEVFS_SETINTERFACE, &si);
-            R.rearms++; sinceRearm = 0; draining = false;
+            R.rearms++; sinceRearm = 0; draining = false; cumTd = 0;
             if (!prime()) break;
         }
     }
@@ -409,8 +436,8 @@ StreamResult runTone(int rate, int ms, int ampDb, int urbMs, int nUrbReq, int re
     return R;
 }
 
-std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrb, int rearmEvery) {
-    StreamResult R = runTone(rate, ms, ampDb, urbMs, nUrb, rearmEvery);
+std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrb, int rearmEvery, bool avoid) {
+    StreamResult R = runTone(rate, ms, ampDb, urbMs, nUrb, rearmEvery, avoid);
     std::string out = R.info;
     if (!R.info.empty()) out += "; ";
     addf(out, "enviados: %d, completados: %d, con error: %d", R.submitted, R.completed, R.badStatus);
@@ -420,17 +447,17 @@ std::string tone(int rate, int ms, int ampDb, int urbMs, int nUrb, int rearmEver
     return (R.ok ? "OK;" : "ERR;") + out + (R.ok ? "" : " · " + R.fail);
 }
 
-// Prueba varias configuraciones seguidas y resume cuál aguanta.
-std::string sweep(int rate, int ms) {
-    struct Cfg { int urbMs, n, rearm; };
-    const std::vector<Cfg> cfgs = {{1, 32, 0}, {2, 16, 0}, {4, 16, 0}, {8, 8, 0}, {16, 8, 0}, {16, 4, 0}, {4, 16, 100}, {2, 16, 150}};
+// Prueba varias configuraciones seguidas y resume cuál aguanta. "evita" = ningún URB termina en el límite de segmento del anillo.
+std::string sweep(int rate, int ms, int ampDb) {
+    struct Cfg { int urbMs, n, rearm; bool avoid; };
+    const std::vector<Cfg> cfgs = {{1, 32, 0, false}, {1, 32, 0, true}, {2, 16, 0, false}, {2, 16, 0, true},
+                                   {16, 8, 0, false}, {16, 8, 0, true}, {8, 8, 0, true}, {4, 16, 0, true}};
     std::string out;
     for (const Cfg& c : cfgs) {
-        StreamResult R = runTone(rate, ms, -40, c.urbMs, c.n, c.rearm);
+        StreamResult R = runTone(rate, ms, ampDb, c.urbMs, c.n, c.rearm, c.avoid);
         addf(out, "URB %2d ms x%2d%s: %s | completados %d de %d enviados, %lld ms, hueco máx %lld ms, errores %d",
-             c.urbMs, c.n, c.rearm ? " (reactiva)" : "", R.ok ? "AGUANTÓ" : "SE ATASCÓ",
+             c.urbMs, c.n, c.avoid ? " (evita)" : "", R.ok ? "AGUANTÓ" : "SE ATASCÓ",
              R.completed, R.submitted, static_cast<long long>(R.elapsed), static_cast<long long>(R.maxGap), R.badStatus);
-        if (c.rearm) addf(out, ", reactivaciones %d", R.rearms);
         if (!R.ok) addf(out, " [%s]", R.fail.c_str());
         out += "\n";
         usleep(300000);
@@ -465,13 +492,18 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_mimusica_NativeUsb_labSetVolume(JNIEnv* env, jobject, jint raw) { return env->NewStringUTF(lab::setVolume(raw).c_str()); }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_example_mimusica_NativeUsb_labTone(JNIEnv* env, jobject, jint rate, jint ms, jint ampDb, jint urbMs, jint nUrb, jint rearm) {
-    return env->NewStringUTF(lab::tone(rate, ms, ampDb, urbMs, nUrb, rearm).c_str());
+Java_com_example_mimusica_NativeUsb_labTone(JNIEnv* env, jobject, jint rate, jint ms, jint ampDb, jint urbMs, jint nUrb, jint rearm, jint avoid) {
+    return env->NewStringUTF(lab::tone(rate, ms, ampDb, urbMs, nUrb, rearm, avoid != 0).c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_example_mimusica_NativeUsb_labSweep(JNIEnv* env, jobject, jint rate, jint ms) {
-    return env->NewStringUTF(lab::sweep(rate, ms).c_str());
+Java_com_example_mimusica_NativeUsb_labSweep(JNIEnv* env, jobject, jint rate, jint ms, jint ampDb) {
+    return env->NewStringUTF(lab::sweep(rate, ms, ampDb).c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labMute(JNIEnv* env, jobject, jint mode) {
+    return env->NewStringUTF(lab::mute(mode).c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
