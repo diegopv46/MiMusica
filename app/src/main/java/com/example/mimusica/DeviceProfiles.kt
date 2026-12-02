@@ -28,6 +28,7 @@ object DeviceProfiles {
     private var sp: SharedPreferences? = null
     private var started = false
     private var baseline: Dsp.Custom? = null
+    private var baselineOn = false
     private var applied: Dsp.Custom? = null
 
     private fun rank(t: Int): Int = when (t) {
@@ -94,12 +95,12 @@ object DeviceProfiles {
         }
         if (c != null) {
             if (c === applied && src == active) return
-            if (active.isEmpty()) baseline = Dsp.snapshot()
+            if (active.isEmpty()) { baseline = Dsp.snapshot(); baselineOn = Dsp.enabled }
             Dsp.applySnapshot(c)
             applied = c
             active = src
         } else if (active.isNotEmpty()) {
-            baseline?.let { Dsp.applySnapshot(it) }
+            baseline?.let { Dsp.applySnapshot(it); if (!baselineOn) { Dsp.enabled = false; Dsp.commit() } }
             baseline = null
             applied = null
             active = ""

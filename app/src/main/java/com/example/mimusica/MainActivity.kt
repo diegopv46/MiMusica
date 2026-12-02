@@ -252,7 +252,11 @@ class MainActivity : ComponentActivity() {
             val sysDark = isSystemInDarkTheme()
             val dark = when (AppPrefs.theme) { 1 -> false; 2 -> true; else -> sysDark }
             val ctx = LocalContext.current
-            val scheme = if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+            val scheme = if (Build.VERSION.SDK_INT >= 31) {
+                if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+            } else {
+                if (dark) darkColorScheme() else lightColorScheme()
+            }
             val view = LocalView.current
             SideEffect {
                 val w = (view.context as android.app.Activity).window

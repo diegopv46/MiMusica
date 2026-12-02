@@ -55,13 +55,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.graphics.BitmapFactory
 
-object ArtCache { val cache = LruCache<Uri, Bitmap>(150) }
+object ArtCache {
+    private val maxKb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceIn(8 * 1024, 64 * 1024)
+    val cache = object : LruCache<Uri, Bitmap>(maxKb) {
+        override fun sizeOf(key: Uri, value: Bitmap): Int = value.byteCount / 1024
+    }
+}
+
+private fun decodeScaled(path: String, max: Int = 512): Bitmap? {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, o)
+    var s = 1
+    while (o.outWidth / (s * 2) >= max && o.outHeight / (s * 2) >= max) s *= 2
+    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = s })
+}
 
 suspend fun loadArt(ctx: Context, uri: Uri): Bitmap? {
     ArtCache.cache.get(uri)?.let { return it }
     val custom = uri.lastPathSegment?.toLongOrNull()?.let { Covers.fileFor(ctx, it) }
     val b = withContext(Dispatchers.IO) {
-        custom?.let { runCatching { BitmapFactory.decodeFile(it.path) }.getOrNull() }
+        custom?.let { runCatching { decodeScaled(it.path) }.getOrNull() }
             ?: runCatching { ctx.contentResolver.loadThumbnail(uri, Size(512, 512), null) }.getOrNull()
     }
     if (b != null) ArtCache.cache.put(uri, b)

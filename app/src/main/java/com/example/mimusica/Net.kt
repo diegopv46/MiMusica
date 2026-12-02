@@ -33,7 +33,19 @@ object Net {
                     val loc = c.getHeaderField("Location") ?: return code to null
                     u = URL(URL(u), loc).toString().replaceFirst("http://", "https://")
                 } else {
-                    return code to (if (code == 200) c.inputStream.use { it.readBytes() } else null)
+                    return code to (if (code == 200) c.inputStream.use { ins ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 15_000_000) return code to null
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } else null)
                 }
             } finally {
                 c.disconnect()

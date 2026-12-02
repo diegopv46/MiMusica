@@ -46,7 +46,9 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     private fun framesToUs(frames: Long) = frames * 1_000_000L / max(1, engineRate)
     private fun slack() = engineRate / 1000 + 2
-    private fun drained() = NativeUsb.labStreamWritten() - NativeUsb.labStreamPlayedIdx() <= slack()
+    /** Cuadros escritos que todavía no suenan (descontando lo descartado por un salto). */
+    private fun ahead(): Long = NativeUsb.labStreamWritten() - max(NativeUsb.labStreamPlayedIdx(), flushIdx)
+    private fun drained() = ahead() <= slack()
 
     private fun startEngine(rate: Int): Boolean {
         val err = UsbExclusive.startStream(rate, !playing)
@@ -107,6 +109,8 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
             }
             pendingFmt = null
         }
+        // No acumular más de ~300 ms por delante: el fundido y el ReplayGain se calculan con la posición que suena
+        if (ahead() > engineRate * 3L / 10) return false
         val f = fmt ?: return true
         if (needInit) { startUs = max(0L, presentationTimeUs); needInit = false; needSync = false }
         else if (needSync) { startUs = presentationTimeUs - framesToUs(writtenSince); needSync = false }

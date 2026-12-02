@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -50,6 +51,23 @@ object UsbExclusive {
     private var conn: UsbDeviceConnection? = null
     private var claimedName: String? = null
     private var lastVolIdx = -1
+    private var wake: PowerManager.WakeLock? = null
+
+    /** Sin AudioTrack activo Android no mantiene la CPU despierta: la mantenemos mientras el flujo USB corre. */
+    @Synchronized
+    private fun wake(on: Boolean) {
+        runCatching {
+            if (on) {
+                if (wake == null) {
+                    val pm = appCtx?.getSystemService(PowerManager::class.java) ?: return
+                    wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MiMusica:usb").apply { setReferenceCounted(false) }
+                }
+                if (wake?.isHeld != true) wake?.acquire()
+            } else if (wake?.isHeld == true) {
+                wake?.release()
+            }
+        }
+    }
     private var appCtx: Context? = null
     private var receiver: BroadcastReceiver? = null
     private val main = Handler(Looper.getMainLooper())
@@ -178,7 +196,8 @@ object UsbExclusive {
     fun startStream(rate: Int, paused: Boolean): String? {
         val r = NativeUsb.labStreamStart(rate, 8, 8, 120, if (paused) 1 else 0)
         SessionLog.add("USB exclusivo: flujo a $rate Hz → " + r.substringAfter(';', r))
-        return if (r.startsWith("OK")) null else r.substringAfter(';', r)
+        if (r.startsWith("OK")) { wake(true); return null }
+        return r.substringAfter(';', r)
     }
 
     fun logStats(tag: String) {
@@ -188,6 +207,7 @@ object UsbExclusive {
 
     fun stopStream() {
         val s = NativeUsb.labStreamStop()
+        wake(false)
         SessionLog.add("USB exclusivo: flujo detenido · " + s.substringAfter(';', s))
     }
 
@@ -197,6 +217,7 @@ object UsbExclusive {
         if (!active) return
         active = false
         runCatching { NativeUsb.labStreamStop() }.getOrNull()?.let { SessionLog.add("USB exclusivo: estadísticas finales · " + it.substringAfter(';', it)) }
+        wake(false)
         runCatching { NativeUsb.labRelease() }
         runCatching { conn?.close() }
         conn = null

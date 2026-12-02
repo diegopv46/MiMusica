@@ -158,7 +158,10 @@ std::string claim() {
     return out;
 }
 
+std::mutex lifeMx;   // serializa claim/release y arranque/parada del flujo (se llaman desde hilos distintos)
+
 std::string release() {
+    std::lock_guard<std::mutex> life(lifeMx);
     std::string out;
     for (auto it = S.claimed.rbegin(); it != S.claimed.rend(); ++it) {
         unsigned int ifn = static_cast<unsigned int>(*it);
@@ -705,6 +708,7 @@ std::string streamStats() {
 }
 
 std::string streamStart(int rate, int urbMs, int nUrbReq, int prefillMs, bool startPaused) {
+    std::lock_guard<std::mutex> life(lifeMx);
     if (E.running.load()) return "ERR;ya hay un flujo activo";
     if (E.th.joinable()) E.th.join();
     if (S.claimed.empty()) return "ERR;primero hay que reclamar el DAC";
@@ -763,6 +767,7 @@ std::string streamStart(int rate, int urbMs, int nUrbReq, int prefillMs, bool st
 }
 
 std::string streamStop() {
+    std::lock_guard<std::mutex> life(lifeMx);
     E.stopReq = true;
     if (E.th.joinable()) E.th.join();
     E.running = false;
