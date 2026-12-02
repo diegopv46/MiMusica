@@ -13,7 +13,7 @@ import java.util.Locale
 
 /** Registro en memoria de lo que le pasa al reproductor (saltos, estados, errores) para diagnosticar. */
 object SessionLog {
-    const val BUILD = "entrega 29"
+    const val BUILD = "entrega 30"
     private var sys: android.media.session.MediaController? = null
     private var sysStatus = "sin iniciar"
     val lines = mutableStateListOf<String>()
@@ -21,7 +21,7 @@ object SessionLog {
 
     fun add(msg: String) {
         lines.add(fmt.format(Date()) + "  " + msg)
-        while (lines.size > 120) lines.removeAt(0)
+        while (lines.size > 300) lines.removeAt(0)
     }
 
     fun clear() = lines.clear()

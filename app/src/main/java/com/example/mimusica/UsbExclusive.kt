@@ -49,6 +49,7 @@ object UsbExclusive {
 
     private var conn: UsbDeviceConnection? = null
     private var claimedName: String? = null
+    private var lastVolIdx = -1
     private var appCtx: Context? = null
     private var receiver: BroadcastReceiver? = null
     private val main = Handler(Looper.getMainLooper())
@@ -79,7 +80,12 @@ object UsbExclusive {
         val am = appCtx?.getSystemService(AudioManager::class.java) ?: return
         val idx = am.getStreamVolume(AudioManager.STREAM_MUSIC)
         val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        gain = if (idx <= 0) 0f else 10.0.pow(min(curveDb(idx, mx), capDb) / 20.0).toFloat()
+        val db = min(curveDb(idx, mx), capDb)
+        gain = if (idx <= 0) 0f else 10.0.pow(db / 20.0).toFloat()
+        if (idx != lastVolIdx) {
+            lastVolIdx = idx
+            SessionLog.add("USB exclusivo: volumen del teléfono %d de %d → %.1f dB (límite %.0f dB)".format(idx, mx, db, capDb))
+        }
     }
 
     private val tick = object : Runnable {
@@ -145,6 +151,7 @@ object UsbExclusive {
     }
 
     private fun activate(app: Context, name: String) {
+        lastVolIdx = -1
         updateGain()
         active = true
         enabled = true
@@ -174,6 +181,11 @@ object UsbExclusive {
         return if (r.startsWith("OK")) null else r.substringAfter(';', r)
     }
 
+    fun logStats(tag: String) {
+        val s = runCatching { NativeUsb.labStreamStats() }.getOrNull() ?: return
+        SessionLog.add("USB exclusivo [$tag] · " + s.substringAfter(';', s))
+    }
+
     fun stopStream() {
         val s = NativeUsb.labStreamStop()
         SessionLog.add("USB exclusivo: flujo detenido · " + s.substringAfter(';', s))
@@ -184,7 +196,7 @@ object UsbExclusive {
     fun fallbackNow(reason: String) {
         if (!active) return
         active = false
-        runCatching { NativeUsb.labStreamStop() }
+        runCatching { NativeUsb.labStreamStop() }.getOrNull()?.let { SessionLog.add("USB exclusivo: estadísticas finales · " + it.substringAfter(';', it)) }
         runCatching { NativeUsb.labRelease() }
         runCatching { conn?.close() }
         conn = null

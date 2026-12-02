@@ -78,6 +78,7 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
                 if (usb) stopEngine()
                 leaveUsb("formato no compatible con el modo exclusivo (${inputFormat.sampleRate} Hz, ${inputFormat.channelCount} canales)")
             } else if (usb) {
+                UsbExclusive.logStats("pista nueva ${inputFormat.sampleRate} Hz")
                 // misma frecuencia: seguimos sin cortar (pistas seguidas sin pausa); otra frecuencia: primero se vacía lo anterior
                 pendingFmt = if (inputFormat.sampleRate == engineRate) null else inputFormat
                 return
@@ -166,7 +167,7 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     override fun pause() {
         playing = false
-        if (usb) NativeUsb.labStreamPause(1) else super.pause()
+        if (usb) { UsbExclusive.logStats("pausa"); NativeUsb.labStreamPause(1) } else super.pause()
     }
 
     override fun playToEndOfStream() {
@@ -179,6 +180,7 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     override fun flush() {
         if (usb) {
+            UsbExclusive.logStats("salto")
             NativeUsb.labStreamFlush()
             flushIdx = NativeUsb.labStreamWritten()
             writtenSince = 0
