@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -117,7 +118,7 @@ object UsbExclusive {
     private fun reflush() {
         val p = WidgetUi.live ?: return
         try {
-            if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE) p.seekTo(p.currentMediaItemIndex, p.currentPosition)
+            if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE && p.playbackState != Player.STATE_ENDED) p.seekTo(p.currentMediaItemIndex, p.currentPosition)
         } catch (_: Exception) {
         }
     }
@@ -152,9 +153,8 @@ object UsbExclusive {
             (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_AUDIO }
         } ?: return false to "No hay ningún DAC USB de audio conectado."
         if (!mgr.hasPermission(dev)) {
-            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-            mgr.requestPermission(dev, PendingIntent.getBroadcast(app, 0, Intent("com.example.mimusica.USB_PERMISSION").setPackage(app.packageName), flags))
-            return false to "Falta el permiso USB: acéptalo y vuelve a activar el interruptor."
+            askPermission(app, mgr, dev) { enable(app) }
+            return false to "Esperando el permiso USB: acéptalo y el modo se activará solo."
         }
         val c = mgr.openDevice(dev) ?: return false to "No pude abrir el dispositivo."
         val o = NativeUsb.labOpen(c.fileDescriptor, c.rawDescriptors ?: ByteArray(0))
@@ -167,6 +167,53 @@ object UsbExclusive {
         if (m.startsWith("OK") && m.split(';').drop(1).any { it == "1" }) NativeUsb.labMute(0)
         return true to (dev.productName ?: "DAC USB")
     }
+
+    /** Pide el permiso USB y, cuando el usuario lo concede, continúa sin que tenga que volver a tocar nada. */
+    private fun askPermission(app: Context, mgr: UsbManager, dev: UsbDevice, then: () -> Unit) {
+        val action = "com.example.mimusica.USB_PERMISSION"
+        val rcv = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                runCatching { app.unregisterReceiver(this) }
+                if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) main.post { then() }
+                else main.post { status = "Permiso USB denegado." }
+            }
+        }
+        ContextCompat.registerReceiver(app, rcv, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+        val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        mgr.requestPermission(dev, PendingIntent.getBroadcast(app, 0, Intent(action).setPackage(app.packageName), flags))
+    }
+
+    /** Devuelve el controlador del sistema a un DAC que quedó sin sonido (p. ej. tras cerrar la app a la fuerza en modo exclusivo). */
+    fun recover(ctx: Context) {
+        if (active || working) { status = "Desactiva el modo exclusivo antes de recuperar el DAC."; return }
+        val app = ctx.applicationContext
+        appCtx = app
+        if (!NativeUsb.available) { status = "La biblioteca nativa no está disponible."; return }
+        working = true
+        status = "Recuperando el DAC…"
+        Thread {
+            val msg = recoverBlocking(app)
+            main.post { working = false; status = msg }
+        }.start()
+    }
+
+    private fun recoverBlocking(app: Context): String {
+        val mgr = app.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return "Este teléfono no ofrece USB host."
+        val dev = mgr.deviceList.values.firstOrNull { d ->
+            (0 until d.interfaceCount).any { d.getInterface(it).interfaceClass == UsbConstants.USB_CLASS_AUDIO }
+        } ?: return "No hay ningún DAC USB de audio conectado."
+        if (!mgr.hasPermission(dev)) {
+            askPermission(app, mgr, dev) { recover(app) }
+            return "Esperando el permiso USB: acéptalo y se recuperará solo."
+        }
+        val c = mgr.openDevice(dev) ?: return "No pude abrir el dispositivo."
+        val r = try { NativeUsb.labRecover(c.fileDescriptor) } finally { c.close() }
+        val msg = "Recuperar DAC: " + r.substringAfter(';', r)
+        SessionLog.add(msg)
+        return msg
+    }
+
+    fun reseek() { main.post { reflush() } }
 
     private fun activate(app: Context, name: String) {
         lastVolIdx = -1
@@ -267,5 +314,9 @@ fun UsbExclusiveSection() {
         Text("Límite de volumen del modo exclusivo: %d dB".format(UsbExclusive.capDb.roundToInt()), modifier = Modifier.padding(top = 6.dp))
         Slider(value = UsbExclusive.capDb, valueRange = -40f..0f, onValueChange = { UsbExclusive.setCap(ctx, it) })
         Text("Con el volumen del teléfono al máximo, el nivel nunca pasará de este límite. Empieza bajo.", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(
+            onClick = { UsbExclusive.recover(ctx) }, enabled = !UsbExclusive.working && !UsbExclusive.enabled,
+            modifier = Modifier.padding(top = 8.dp)
+        ) { Text("Recuperar DAC (si quedó sin sonido)") }
     }
 }

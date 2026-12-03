@@ -1,6 +1,7 @@
 package com.example.mimusica
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -18,7 +19,11 @@ import kotlin.math.min
  * todo pasa al DefaultAudioSink como siempre.
  */
 class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: AudioSink) : ForwardingAudioSink(inner) {
+    private companion object { const val IDLE_MS = 60_000L }
     private var usb = false
+    private var engineOn = false      // el flujo USB está corriendo
+    private var idle = false          // flujo detenido por una pausa larga (el DAC sigue reclamado)
+    private var pausedAt = 0L
     private var playing = false
     private var fmt: Format? = null
     private var fmtBuf = 0
@@ -54,6 +59,8 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
         val err = UsbExclusive.startStream(rate, !playing)
         if (err != null) return false
         engineRate = rate
+        engineOn = true; idle = false
+        pausedAt = SystemClock.elapsedRealtime()
         flushIdx = 0; writtenSince = 0
         needInit = true; needSync = false; ended = false
         curGain = UsbExclusive.gain * vol
@@ -61,14 +68,34 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
     }
 
     private fun stopEngine() {
-        if (engineRate != 0) UsbExclusive.stopStream()
+        if (engineOn) UsbExclusive.stopStream()
+        engineOn = false; idle = false
         engineRate = 0
+    }
+
+    /** En pausa larga: se detiene el flujo (libera el wake lock) y se pide un re-seek para no perder el audio ya encolado. */
+    private fun maybeIdle() {
+        if (usb && engineOn && !playing && SystemClock.elapsedRealtime() - pausedAt > IDLE_MS) {
+            UsbExclusive.logStats("pausa larga: detengo el flujo")
+            UsbExclusive.stopStream()
+            engineOn = false
+            idle = true
+            UsbExclusive.reseek()
+        }
+    }
+
+    private fun wakeFromIdle() {
+        if (!idle) return
+        if (startEngine(engineRate)) return
+        leaveUsb("no pude reanudar el flujo USB")
+        fmt?.let { super.configure(it, fmtBuf, fmtCh) }
     }
 
     /** Sale del modo exclusivo y deja que el DefaultAudioSink siga con la pista actual. */
     private fun leaveUsb(reason: String) {
         UsbExclusive.fallbackNow(reason)
         usb = false
+        engineOn = false; idle = false
         pendingFmt = null
         engineRate = 0
     }
@@ -98,6 +125,12 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         if (!usb) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        maybeIdle()
+        if (idle) {
+            if (playing) wakeFromIdle()
+            if (!usb) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+            if (idle) return false
+        }
         val pf = pendingFmt
         if (pf != null) {
             if (!drained()) return false
@@ -159,6 +192,7 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
         if (!usb) return super.getCurrentPositionUs(sourceEnded)
+        maybeIdle()
         if (needInit) return AudioSink.CURRENT_POSITION_NOT_SET
         val played = min(max(0L, NativeUsb.labStreamPlayedIdx() - flushIdx), writtenSince)
         return startUs + framesToUs(played)
@@ -166,12 +200,16 @@ class SwitchAudioSink(@Suppress("unused") private val ctx: Context, inner: Audio
 
     override fun play() {
         playing = true
+        if (usb && idle) wakeFromIdle()
         if (usb) NativeUsb.labStreamPause(0) else super.play()
     }
 
     override fun pause() {
         playing = false
-        if (usb) { UsbExclusive.logStats("pausa"); NativeUsb.labStreamPause(1) } else super.pause()
+        pausedAt = SystemClock.elapsedRealtime()
+        if (usb) {
+            if (engineOn) { UsbExclusive.logStats("pausa"); NativeUsb.labStreamPause(1) }
+        } else super.pause()
     }
 
     override fun playToEndOfStream() {

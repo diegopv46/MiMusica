@@ -23,6 +23,7 @@ object NativeUsb {
     external fun labStreamStop(): String
     external fun labStreamPause(paused: Int)
     external fun labStreamFlush()
+    external fun labRecover(fd: Int): String
     external fun labRelease(): String
     external fun labReset(): String
 

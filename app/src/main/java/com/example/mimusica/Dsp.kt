@@ -73,6 +73,15 @@ object Dsp {
         val fout = if (hasNext) ((durMs - posMs).toFloat() / f).coerceIn(0f, 1f) else 1f
         return min(fin, fout)
     }
+    /** Igual que fadeGain, pero con la posición DENTRO de la pista que se está procesando (no la que suena ahora). */
+    fun fadeGainAt(tposMs: Long): Float {
+        val f = fadeMs
+        if (f <= 0 || durMs <= 0) return 1f
+        val t = if (tposMs < 0) 0L else tposMs
+        val fin = (t.toFloat() / f).coerceIn(0f, 1f)
+        val fout = if (hasNext) ((durMs - t).toFloat() / f).coerceIn(0f, 1f) else 1f
+        return min(fin, fout)
+    }
     @Volatile private var ver = 0
 
     /** Contador de cambios. Al subirlo se publica una copia inmutable de la configuración para el hilo de audio. */

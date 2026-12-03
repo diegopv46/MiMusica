@@ -35,6 +35,8 @@ class DspAudioSink(private val ctx: Context, inner: AudioSink) : ForwardingAudio
     private var ringHead = 0
     private var ringCount = 0
     private var lastFade = 1f
+    private var outOffsetUs = Long.MIN_VALUE
+    private var bufPtsUs = 0L
 
     // Limitador de picos: anticipación de ~2 ms, enlazado entre canales, liberación de ~80 ms.
     // El mínimo de la ventana se obtiene con una cola monótona: coste constante por muestra.
@@ -154,11 +156,17 @@ class DspAudioSink(private val ctx: Context, inner: AudioSink) : ForwardingAudio
         super.configure(floatFormat, specifiedBufferSize, outputChannels)
     }
 
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        outOffsetUs = outputStreamOffsetUs
+        super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+    }
+
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         if (!active) return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         var p = pending
         if (p == null) {
             if (!buffer.hasRemaining()) return true
+            bufPtsUs = presentationTimeUs
             p = process(buffer)
             if (!p.hasRemaining()) return true
             pending = p
@@ -219,7 +227,9 @@ class DspAudioSink(private val ctx: Context, inner: AudioSink) : ForwardingAudio
         val doDsp = on && nf > 0
         val modify = doDsp || abs(gain - 1.0) > 1e-6
         val fg0 = lastFade
-        val fg1 = Dsp.fadeGain()
+        // posición dentro de la pista que se procesa (pts − desfase del flujo), no la que suena: así el fundido cae sobre el audio correcto
+        val fg1 = if (outOffsetUs == Long.MIN_VALUE) Dsp.fadeGain()
+        else Dsp.fadeGainAt((bufPtsUs - outOffsetUs) / 1000L + (frames * 1000.0 / rate).toLong())
         lastFade = fg1
         val fgStep = if (frames > 0) (fg1 - fg0) / frames else 0f
         val fading = fg0 < 0.999f || fg1 < 0.999f

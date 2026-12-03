@@ -774,6 +774,31 @@ std::string streamStop() {
     return streamStats();
 }
 
+// Pide al sistema que vuelva a asociar un controlador a cada interfaz del dispositivo (p. ej. tras un cierre brusco con el DAC reclamado).
+std::string recoverDevice(int fd) {
+    if (fd < 0) return "ERR;sin descriptor";
+    int attached = 0, already = 0, none = 0, bad = 0;
+    std::string detail;
+    for (int ifn = 0; ifn < 32; ++ifn) {
+        usbdevfs_ioctl cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.ifno = ifn;
+        cmd.ioctl_code = USBDEVFS_CONNECT;
+        cmd.data = nullptr;
+        errno = 0;
+        const int r = ioctl(fd, USBDEVFS_IOCTL, &cmd);
+        if (r > 0) { attached++; addf(detail, "interfaz %d reconectada; ", ifn); }
+        else if (r == 0) { none++; addf(detail, "interfaz %d: ningún controlador quiso tomarla; ", ifn); }
+        else if (errno == EBUSY) { already++; }
+        else if (errno == ENOENT) { /* no existe esa interfaz */ }
+        else { bad++; addf(detail, "interfaz %d: error %d (%s); ", ifn, errno, strerror(errno)); }
+    }
+    char head[160];
+    snprintf(head, sizeof(head), "%s;reconectadas: %d, ya asociadas: %d, sin controlador: %d, con error: %d; ",
+             bad ? "ERR" : "OK", attached, already, none, bad);
+    return std::string(head) + detail;
+}
+
 std::string jstr(JNIEnv* env, jstring s) { (void)env; (void)s; return ""; }
 
 }  // namespace lab
@@ -866,4 +891,9 @@ Java_com_example_mimusica_NativeUsb_labStreamPlayedIdx(JNIEnv*, jobject) {
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_example_mimusica_NativeUsb_labStreamWritten(JNIEnv*, jobject) {
     return static_cast<jlong>(lab::E.wr.load(std::memory_order_acquire));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_mimusica_NativeUsb_labRecover(JNIEnv* env, jobject, jint fd) {
+    return env->NewStringUTF(lab::recoverDevice(fd).c_str());
 }
